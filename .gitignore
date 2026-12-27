@@ -1,0 +1,6 @@
+/build/
+/QuickEntry-*
+*.log
+*.dll
+*.zip
+/vendor/
