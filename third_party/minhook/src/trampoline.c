@@ -126,7 +126,10 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
 
         copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
-        if (hs.flags & F_ERROR)
+        // Quick Entry: once the jump fits, the next instruction stays in
+        // place. HDE may not recognize it (e.g. BMI2 SHLX), but it isn't
+        // copied or relocated. Still reject every undecodable copied byte.
+        if ((hs.flags & F_ERROR) && oldPos < sizeof(JMP_REL))
             return FALSE;
 
         pCopySrc = (LPVOID)pOldInst;

@@ -1,4 +1,4 @@
-// Quick Entry 0.1.7, LMB Native 0.9.1. Adapted from Zlizz3R's Faster Startup 1.1.0
+// Quick Entry 0.1.8, LMB Native and Tequila Native. Adapted from Zlizz3R's Faster Startup 1.1.0
 // (MIT, see LICENSE-upstream.txt). Windows hook library: MinHook 1.3.4.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -26,6 +26,11 @@ constexpr U proceed=0x3ccaf19b;
 constexpr Byte cv[] = {0x52,0x53,0x44,0x53,0xba,0x12,0x69,0x2a,0x4f,0xeb,0x7f,0x42,
                        0x4c,0x4c,0x44,0x20,0x50,0x44,0x42,0x2e,1,0,0,0};
 Byte* image;
+bool tequila{};
+Byte* tequilaModule{};
+constexpr U setButton=0x439eeb0, crossReturn=0x20b727, menuReturn=0x20b7c3;
+using SetButton=void(*)(Byte*,U,U);
+SetButton setButtonOrig;
 Command listOrig,createOrig,timerOrig;
 Account accountOrig;
 Player getPlayer;
@@ -51,8 +56,16 @@ bool identity(Byte* base) {
     auto pe=reinterpret_cast<IMAGE_NT_HEADERS64*>(base+dos->e_lfanew);
     auto& h=pe->OptionalHeader;
     if(pe->Signature!=IMAGE_NT_SIGNATURE || pe->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 ||
-       h.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || h.SizeOfImage!=0xb545000 ||
-       pe->FileHeader.NumberOfSections!=15) return false;
+       h.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    // Tequila's classic-mod compatibility mode temporarily exposes the original image size.
+    if(pe->FileHeader.NumberOfSections==12) {
+        auto sec=IMAGE_FIRST_SECTION(pe);
+        if((h.SizeOfImage!=0xb073000 && h.SizeOfImage!=0xb06d000) ||
+           pe->FileHeader.TimeDateStamp!=0x6af783d4 ||
+           pe->FileHeader.SizeOfOptionalHeader!=sizeof(IMAGE_OPTIONAL_HEADER64) ||
+           sec[10].VirtualAddress!=0xb06d000 || memcmp(sec[10].Name,".pcdata",8) ||
+           sec[11].VirtualAddress!=0xb072000 || memcmp(sec[11].Name,".pctext",8)) return false;
+    } else if(h.SizeOfImage!=0xb545000 || pe->FileHeader.NumberOfSections!=15) return false;
     const auto& d=h.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
     if(d.Size!=sizeof(IMAGE_DEBUG_DIRECTORY) || d.VirtualAddress>h.SizeOfImage-d.Size) return false;
     auto debug=reinterpret_cast<IMAGE_DEBUG_DIRECTORY*>(base+d.VirtualAddress);
@@ -85,6 +98,26 @@ std::atomic<bool> usePad{},overviewSeen{};
 std::atomic<ULONGLONG> pulseAt{};
 std::atomic<bool> warmReady{};
 std::atomic<ULONGLONG> pulseEnd{};
+std::atomic<bool> observedCross{},observedMenu{},observedOther{};
+#ifdef TEST_ENTRY
+U testKey{};
+bool windowKey(U key) {testKey=key;return true;}
+#else
+// Queue only to the foreground game window. Never send desktop-wide input.
+bool windowKey(U key) {
+    HWND hwnd=GetForegroundWindow();
+    DWORD pid=0;
+    GetWindowThreadProcessId(hwnd,&pid);
+    if(!hwnd || pid!=GetCurrentProcessId() || GetWindow(hwnd,GW_OWNER) ||
+       GetClassLongPtrW(hwnd,GCW_ATOM)==32770 || IsIconic(hwnd) ||
+       (GetAsyncKeyState(key)&0x8000) || (GetAsyncKeyState(VK_MENU)&0x8000) ||
+       (GetAsyncKeyState(VK_CONTROL)&0x8000) || (GetAsyncKeyState(VK_SHIFT)&0x8000))
+        return false;
+    LPARAM data=1|(MapVirtualKeyW(key,MAPVK_VK_TO_VSC)<<16);
+    if(!PostMessageW(hwnd,WM_KEYDOWN,key,data)) return false;
+    return PostMessageW(hwnd,WM_KEYUP,key,data|0xc0000000U)!=FALSE;
+}
+#endif
 constexpr ULONGLONG spent=~0ULL;
 bool currentCall(const void* caller) {
     return caller==image+currentSample || caller==image+mergedSample;
@@ -122,7 +155,22 @@ bool padMatches(Byte* runtime) {
         return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {note("Pad: unreadable runtime layout.");return false;}
 }
+bool tequilaMatches(Byte* rt) {
+    if(!rt) return false;
+    __try {
+        auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(rt+get<U>(rt+60));
+        if(nt->Signature!=IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage!=0x1c1c000 ||
+           nt->FileHeader.TimeDateStamp!=0x6b3049e9) return false;
+        return !memcmp(image+setButton,"\xb8\x01\x00\x00\x00\xc4\xe2\x69\xf7\xc0\x45\x85\xc0\x74\x10",15)
+            && !memcmp(rt+crossReturn-21,"\xb0\xee\x39\x04\x41\x89\xf8\x41\x83\xe0\x04\x48\x89\xf1\xba\x06\0\0\0\xff\xd0",21)
+            && !memcmp(rt+menuReturn-21,"\xb0\xee\x39\x04\x41\x89\xf8\x41\x83\xe0\x01\x48\x89\xf1\xba\x0b\0\0\0\xff\xd0",21);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+}
 Byte* findRuntime() {
+    if(tequila) {
+        auto rt=reinterpret_cast<Byte*>(GetModuleHandleW(L"tequila_native.dll"));
+        return tequilaMatches(rt)?rt:nullptr;
+    }
     auto named=reinterpret_cast<Byte*>(GetModuleHandleW(L"larp_runtime.dll"));
     if(padMatches(named)) return named;
     HMODULE modules[1024]{};
@@ -196,7 +244,8 @@ void samplePulse(U& buttons,ULONGLONG now,bool foreground) {
     if(!start || start==spent) return;
     if(buttons || !foreground || overviewSeen) {
         if(pulseAt.exchange(spent)!=spent)
-            note("Pad: cancelled due to real input, focus or overview.");
+            note(buttons?"Pad: real Cross input. Leaving startup manual.":
+                !foreground?"Pad: game lost focus.":"Pad: overview already started.");
         return;
     }
     if(now<start) return;
@@ -239,6 +288,33 @@ bool readPadHook(void* reading,U* state) {
         else samplePulse(*state,GetTickCount64(),pid==GetCurrentProcessId());
     }
     return ok;
+}
+// Tequila 0.7.2 sends the joined controller state to the engine one button
+// at a time. Only handle the two known calls from its update_pad routine.
+bool tequilaButton(const void* caller,U number) {
+    return (number==6 && caller==tequilaModule+crossReturn) ||
+           (number==11 && caller==tequilaModule+menuReturn);
+}
+void buttonHook(Byte* pad,U number,U value) {
+    auto caller=_ReturnAddress();
+    if(number==6 || number==11) {
+        if(tequilaButton(caller,number)) {
+            auto& seen=number==6?observedCross:observedMenu;
+            if(!seen.load() && !seen.exchange(true))
+                note(number==6?"Pad: Tequila Cross callback observed.":"Pad: Tequila Menu callback observed.");
+        } else if(!observedOther.load() && !observedOther.exchange(true)) {
+            note("Pad: other button source observed; left untouched.");
+        }
+    }
+    auto menu=menuAt.load();
+    if(number==11 && menu && menu!=spent
+       && tequilaButton(caller,number)) {
+        DWORD pid=0;
+        GetWindowThreadProcessId(GetForegroundWindow(),&pid);
+        const bool front=pid==GetCurrentProcessId();
+        menuSample(value,GetTickCount64(),front);
+    }
+    setButtonOrig(pad,number,value);
 }
 // Only script callbacks access scenes. No background polling of game memory.
 struct Flight {
@@ -283,10 +359,10 @@ constexpr U cutscene=0x4bf56c0,dead=0x4bd0030,ped=0x4504480,streaming=0x445fa10,
     pauseFlags=0x3e86be0,pendingLoad=0x4461d70,fadedIn=0x3cd48c0;
 bool readinessMatches() {
     struct Check {U offset;uint64_t head,tag;};
-    constexpr Check checks[]={
+    const Check checks[]={
         {cutscene,0x798328ec83485756ULL,0x894805edee0a3d8dULL},
         {dead,0x798338ec83485756ULL,0x894805f0449a3d8dULL},
-        {ped,0x8330ec06bf34dbe9ULL,0x48065d00493d8d48ULL},
+        {ped,tequila?0x8330ec8348535756ULL:0x8330ec06bf34dbe9ULL,0x48065d00493d8d48ULL},
         {streaming,0x798328ec83485756ULL,0x894806674aba3d8dULL},
         {pauseFlags,0x798328ec83485756ULL,0x894806c4d8ea3d8dULL},
         {pendingLoad,0x798328ec83485756ULL,0x89480667275a3d8dULL},
@@ -316,10 +392,10 @@ Play playState() {
     return query(dead,id)?Play::Cancel:Play::Ready;
 }
 struct AutoPause {
-    bool enabled{},first{},leftLoad{};
+    bool enabled{},first{},leftLoad{},nativeStart{};
     ULONGLONG until{},next{},ready{};
     void begin(bool initial,ULONGLONG now,ULONGLONG cross) {
-        first=enabled && initial && cross && now<cross+90000;
+        first=enabled && initial && (nativeStart ? now<deadline : (cross && now<cross+90000));
         if(until) {until=0;note("Pause: cancelled on new overview.");}
     }
     void shortened(ULONGLONG now) {
@@ -338,7 +414,12 @@ struct AutoPause {
         if(state!=Play::Ready) return;
         if(!ready) ready=now;
         if(now-ready>=375) {
-            until=0;menuAt=now;note("Pause: gameplay ready. Requested one Menu press.");
+            until=0;
+            if(nativeStart && !observedMenu) {
+                note(windowKey(VK_ESCAPE)?"Pause: posted Esc to game window.":"Pause: skipped Esc, window or input unavailable.");
+            } else {
+                menuAt=now;note("Pause: gameplay ready. Requested one Menu press.");
+            }
         }
     }
 } autoPause;
@@ -423,7 +504,7 @@ void accountHook(Byte* s) {
         if(usePad) {
             if(!overviewSeen) {
                 pulseAt=GetTickCount64();
-                note("Pad: armed Cross on signed-in Player prompt. No direct Continue.");
+                note("Pad: armed Cross on signed-in Player prompt.");
             }
             return;
         }
@@ -450,7 +531,16 @@ bool configure(bool camera,bool login,Byte* runtime=nullptr) {
     bool camReady=cam && queue(sceneList,(void*)listHook,(void**)&listOrig)
                       && queue(createScene,(void*)createHook,(void**)&createOrig)
                       && queue(timer,(void*)timerHook,(void**)&timerOrig);
-    if(acc && runtime) {
+    if(autoPause.nativeStart && runtime && tequila) {
+        tequilaModule=runtime;
+        if(!tequilaMatches(runtime) || !queue(setButton,(void*)buttonHook,(void**)&setButtonOrig)) {
+            MH_Uninitialize();
+            autoPause.nativeStart=false;
+            autoPause.enabled=false;
+            note("Tequila button helper unavailable. Retrying with camera only.");
+            return configure(camera,false);
+        }
+    } else if(acc && runtime) {
         auto site=runtime+padRva;
         if(MH_CreateHook(site,(void*)readPadHook,(void**)&readPadOrig)!=MH_OK ||
            MH_QueueEnableHook(site)!=MH_OK) {
@@ -487,9 +577,16 @@ DWORD WINAPI start(void* mod) {
     size_t space=1024-(leaf-file);
     wcscpy_s(leaf,space,L"QuickEntry.log");
     logFile=CreateFileW(file,FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    note("Quick Entry 0.1.7, LMB Native 0.9.1 test.");
+    note("Quick Entry 0.1.8.");
     image=reinterpret_cast<Byte*>(GetModuleHandleW(nullptr));
     if(!identity(image)) { note("Unsupported game layout. Inactive."); return 0; }
+    tequila=get<WORD>(image+get<U>(image+60)+6)==12;
+    if(tequila) {
+        if(!tequilaMatches(reinterpret_cast<Byte*>(GetModuleHandleW(L"tequila_native.dll")))) {
+            note("Unknown Tequila runtime or input layout. Inactive.");return 0;
+        }
+        note("Tequila Native 0.7.2 verified.");
+    }
     wcscpy_s(leaf,space,L"QuickEntry.ini");
     auto setting=[&](const wchar_t* key,int value=1) {
         return GetPrivateProfileIntW(L"QuickEntry",key,value,file)==1;
@@ -497,7 +594,9 @@ DWORD WINAPI start(void* mod) {
     HMODULE pin;
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN|GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                             reinterpret_cast<LPCWSTR>(mod),&pin)) return 0;
-    bool login=setting(L"ContinueAccount",0);
+    const bool nativeStart=tequila;
+    bool login=!nativeStart && setting(L"ContinueAccount",0);
+    if(nativeStart) note("Tequila handles startup. Account helper disabled.");
     Byte* runtime=nullptr;
     if(login && setting(L"SendCross",0)) {
         runtime=findRuntime();
@@ -507,15 +606,17 @@ DWORD WINAPI start(void* mod) {
         }
     }
     if(setting(L"PauseAfterLoading",0)) {
+        if(nativeStart) runtime=findRuntime();
         autoPause.enabled=runtime && setting(L"SkipCamera") && readinessMatches();
-        note(autoPause.enabled?"Pause: enabled for first automatic entry.":"Pause: required startup helpers or checks unavailable.");
+        autoPause.nativeStart=nativeStart && autoPause.enabled;
+        note(autoPause.enabled?"Pause: enabled for initial load.":"Pause: required startup helpers or checks unavailable.");
     }
     if(!configure(setting(L"SkipCamera"),login,runtime)) {
         note("No helpers installed. Check settings, layout or conflicting mods.");
         return 0;
     }
     if(accountOn) {
-        if(usePad && waitForWarmup()) {
+        if(usePad && !tequila && waitForWarmup()) {
             note("Pad: confirmed blocking pipeline warm-up complete for this launch.");
             warmReady=true;
         }
@@ -575,15 +676,24 @@ int main(int argc,char** argv) {
     image=(Byte*)VirtualAlloc(nullptr,0xb545000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
     assert(image && input.read((char*)image,4096));
     auto nt=(IMAGE_NT_HEADERS64*)(image+get<U>(image+60));
-    assert(nt->OptionalHeader.SizeOfImage==0xb545000 && nt->FileHeader.NumberOfSections==15);
+    tequila=nt->FileHeader.NumberOfSections==12;
+    assert(tequila ? nt->OptionalHeader.SizeOfImage==0xb073000 :
+        (nt->OptionalHeader.SizeOfImage==0xb545000 && nt->FileHeader.NumberOfSections==15));
     auto sh=IMAGE_FIRST_SECTION(nt);
-    for(int i=0;i<15;++i) {
+    for(int i=0;i<nt->FileHeader.NumberOfSections;++i) {
         if(!sh[i].SizeOfRawData) continue;
         assert(uint64_t(sh[i].VirtualAddress)+sh[i].SizeOfRawData<=0xb545000);
         input.seekg(sh[i].PointerToRawData);
         assert(input.read((char*)image+sh[i].VirtualAddress,sh[i].SizeOfRawData));
     }
-    assert(identity(image) && cameraMatches(image) && accountMatches(image));
+    assert(identity(image));
+    assert(cameraMatches(image));
+    assert(accountMatches(image));
+    if(tequila) {
+        nt->OptionalHeader.SizeOfImage=0xb06d000;assert(identity(image));
+        nt->OptionalHeader.SizeOfImage=0xb06e000;assert(!identity(image));
+        nt->OptionalHeader.SizeOfImage=0xb073000;
+    }
     assert(currentCall(image+0x6aedaa) && currentCall(image+0x7a425b) && !currentCall(image+0x6aee5f));
     U buttons=0;
     constexpr char marker[]="2026-12-26T23:51:00.512528Z INFO stage=\"blocking pipeline warm-up complete\"";
@@ -611,7 +721,7 @@ int main(int argc,char** argv) {
     overviewSeen=false;pulseAt=0;
     puts("PASS: current readings only, pulse timing, release, real input, focus and overview cancellation.");
     image[timer]^=1; assert(!cameraMatches(image)); image[timer]^=1;
-    puts("PASS: LMB Native identity, all function signatures, mismatch rejection.");
+    puts("PASS: native image identity, function signatures, mismatch rejection.");
     cameraOn=true;isLoading=[](){return loadingTest;};
     Byte* m=mgr;Byte* b=block;Byte* s=scene;
     memcpy(image+manager,&m,8);memcpy(mgr+16,&b,8);memcpy(block+24,&s,8);
@@ -659,13 +769,34 @@ int main(int argc,char** argv) {
     auto runtime=(Byte*)VirtualAlloc(nullptr,dlc.size,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
     assert(runtime && rt.read((char*)runtime,4096));
     auto rh=(IMAGE_NT_HEADERS64*)(runtime+get<U>(runtime+60));
-    const auto layout=rh->OptionalHeader.SizeOfImage==standard.size ? standard : dlc;
+    const auto layout=tequila ? PadLayout{0x1c1c000,0x6b3049e9,0,0} :
+        (rh->OptionalHeader.SizeOfImage==standard.size ? standard : dlc);
     assert(rh->OptionalHeader.SizeOfImage==layout.size);
     auto rs=IMAGE_FIRST_SECTION(rh);
     for(int i=0;i<2;++i) {
         assert(uint64_t(rs[i].VirtualAddress)+rs[i].SizeOfRawData<=layout.size);
         rt.seekg(rs[i].PointerToRawData);
         assert(rt.read((char*)runtime+rs[i].VirtualAddress,rs[i].SizeOfRawData));
+    }
+    if(tequila) {
+        assert(tequilaMatches(runtime));
+        runtime[crossReturn-1]^=1;assert(!tequilaMatches(runtime));runtime[crossReturn-1]^=1;
+        assert(VirtualProtect(image+setButton,64,PAGE_EXECUTE_READ,&old));
+        autoPause.enabled=autoPause.nativeStart=true;
+        assert(configure(true,false,runtime) && !usePad && !accountOn && cameraOn && accountMatches(image));
+        observedMenu=true;menuAt=0;menuEnd=0;
+        autoPause.begin(true,1000,0);autoPause.shortened(1100);
+        for(ULONGLONG t=1200;t<=1700;t+=100) autoPause.update(t,Play::Ready);
+        assert(menuAt && !autoPause.until && !accountOn);
+        autoPause.begin(false,1800,0);autoPause.shortened(1900);assert(!autoPause.until);
+        autoPause.begin(true,deadline,0);assert(!autoPause.first);
+        assert(MH_Uninitialize()==MH_OK && tequilaMatches(runtime) && cameraMatches(image));
+        autoPause={};
+        puts("PASS: native startup, untouched account, initial Menu only, timeout and reload.");
+        assert(tequilaButton(runtime+crossReturn,6) && tequilaButton(runtime+menuReturn,11));
+        assert(!tequilaButton(runtime+crossReturn,11) && !tequilaButton(runtime+menuReturn,6));
+        puts("PASS: Tequila Native 0.7.2, both header sizes, controller calls, install and removal.");
+        return 0;
     }
     auto entry=runtime+layout.table+22*8;
     assert(get<uint64_t>(entry)==rh->OptionalHeader.ImageBase+layout.reader);
